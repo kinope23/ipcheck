@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>IP Geo Lookup（IPv6/IPv4対応・強化版）</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 0; padding: 2rem; }
+    .container { max-width: 780px; margin: 0 auto; }
+    h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+    form { display: grid; gap: .8rem; grid-template-columns: 1fr auto; align-items: end; }
+    label { font-size: .9rem; color: #666; }
+    input[type="text"] { width: 100%; padding: .7rem .8rem; border-radius: .6rem; border: 1px solid #bbb; }
+    button { padding: .7rem 1rem; border-radius: .6rem; border: 0; cursor: pointer; font-weight: 600; }
+    button.lookup { background: #2563eb; color: #fff; }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    .hint { font-size: .85rem; color: #666; margin-top: .2rem; }
+    .card { margin-top: 1rem; padding: 1rem; border: 1px solid #bbb; border-radius: .8rem; }
+    .kv { display: grid; grid-template-columns: 10rem 1fr; gap: .5rem .8rem; }
+    .kv div { padding: .2rem 0; }
+    .muted { color: #666; font-size: .9rem; }
+    .warn { color: #845400; }
+    .error { color: #b00020; font-weight: 600; }
+    details { margin-top: .6rem; }
+    .footer-note { margin-top: 1rem; font-size: .85rem; color: #666; }
+    #status { margin-top: .6rem; font-size: .95rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>IP（IPv6/IPv4）から都市名・国名を取得</h1>
+
+    <form id="lookup-form">
+      <div>
+        <label for="ip">IPv6 または IPv4 アドレス</label>
+        <input id="ip" name="ip" type="text" inputmode="latin" autocomplete="off"
+               placeholder="例）240b:13:1da0:3ef0:2dc7:7425:b6d3:9b8e または 8.8.8.8" required />
+        <div class="hint">※都市は推定（ISP拠点など）で誤差があります。</div>
+        <div id="status" class="muted"></div>
+      </div>
+      <button id="lookup-btn" class="lookup" type="button">検索</button>
+    </form>
+
+    <div id="result" class="card" hidden>
+      <div id="result-body"></div>
+      <details>
+        <summary>レスポンスRAWを見る（開く）</summary>
+        <pre id="raw" style="white-space:pre-wrap;"></pre>
+      </details>
+      <div class="footer-note">
+        使用API：<code>ipwho.is</code>（失敗時 <code>ipapi.co</code> にフォールバック）
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // --- 実用的な緩めのバリデーション（API側でも検証されます） ---
+    const ipv4Regex = /^(25[0-5]|2[0-4]\d|[01]?\d?\d)(\.(25[0-5]|2[0-4]\d|[01]?\d?\d)){3}$/;
+    // 短縮表記(::)などを含め広く許容（厳密すぎると正しいIPv6も弾く事があるため緩めに）
+    const ipv6Loose = /^[0-9a-f:.\s]+$/i;
+
+    const el = (id) => document.getElementById(id);
+    const normalizeIP = (s) => (s || "").trim().replace(/^\[|\]$/g, ""); // [IPv6]:port → IPv6
+
+    function setStatus(msg, cls = "muted") {
+      const st = el("status");
+      st.className = cls;
+      st.textContent = msg || "";
+    }
+
+    async function queryIpwho(ip, signal) {
+      const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal });
+      const data = await res.json();
+      if (data && data.success) {
+        return {
+          ok: true,
+          city: data.city || "",
+          country: data.country || "",
+          countryCode: data.country_code || "",
+          asn: data.connection?.asn || "",
+          org: data.connection?.org || "",
+          source: "ipwho.is",
+          raw: data
+        };
+      }
+      return { ok: false, source: "ipwho.is", raw: data };
+    }
+
+    async function queryIpapi(ip, signal) {
+      const res = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, { signal });
+      const data = await res.json();
+      if (data && !data.error) {
+        return {
+          ok: true,
+          city: data.city || "",
+          country: data.country_name || data.country || "",
+          countryCode: data.country || "",
+          asn: data.asn || "",
+          org: data.org || data.org_name || "",
+          source: "ipapi.co",
+          raw: data
+        };
+      }
+      return { ok: false, source: "ipapi.co", raw: data };
+    }
+
+    async function lookup(ip) {
+      // AbortController が使えない環境もあるためガード
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const signal = controller ? controller.signal : undefined;
+      let to;
+      if (controller) {
+        to = setTimeout(() => controller.abort(), 10000); // 10秒でタイムアウト
+      }
+      try {
+        let r = await queryIpwho(ip, signal);
+        if (!r.ok) r = await queryIpapi(ip, signal);
+        return r;
+      } finally {
+        if (to) clearTimeout(to);
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, ch => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[ch]));
+    }
+
+    function renderResult(result) {
+      const container = el("result");
+      const body = el("result-body");
+      const raw = el("raw");
+      container.hidden = false;
+
+      if (!result.ok) {
+        body.innerHTML = `<div class="error">位置情報の取得に失敗しました（${result.source}）。</div>
+                          <div class="muted">IPが無効、APIの制限／未対応、ネットワークやCORSの可能性があります。</div>`;
+        raw.textContent = JSON.stringify(result.raw || { message: "no data" }, null, 2);
+        return;
+      }
+
+      body.innerHTML = `
+        <div class="kv">
+          <div>照会先</div><div>${result.source}</div>
+          <div>国</div><div>${escapeHtml(result.country)} ${result.countryCode ? `(${escapeHtml(result.countryCode)})` : ""}</div>
+          <div>都市</div><div>${escapeHtml(result.city) || "<span class='muted'>(不明)</span>"}</div>
+          <div>ASN/組織</div><div>${escapeHtml(result.asn || "")} ${result.org ? `— ${escapeHtml(result.org)}` : ""}</div>
+        </div>
+        <div class="muted" style="margin-top:.6rem;">※都市は推定値（ISP拠点など）です。</div>
+      `;
+      raw.textContent = JSON.stringify(result.raw, null, 2);
+    }
+
+    async function onLookup() {
+      const ipInput = el("ip");
+      const btn = el("lookup-btn");
+      const ipRaw = ipInput.value;
+      const ip = normalizeIP(ipRaw);
+
+      el("result").hidden = false;
+      el("result-body").textContent = "検索中…";
+      el("raw").textContent = "";
+      setStatus("", "muted");
+
+      if (!ip) {
+        setStatus("IPを入力してください。", "error");
+        el("result-body").textContent = "";
+        return;
+      }
+
+      // 緩めにチェック（不一致でもAPIに投げる）:
+      if (!(ipv4Regex.test(ip) || ipv6Loose.test(ip))) {
+        setStatus("IPの形式が不正の可能性があります（警告：APIには送ります）。", "warn");
+      }
+
+      btn.disabled = true;
+      try {
+        const res = await lookup(ip);
+        renderResult(res);
+      } catch (err) {
+        renderResult({ ok: false, source: "network", raw: { error: String(err && err.message || err) } });
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // 送信（Enter）とボタンクリックの両方で発火
+    window.addEventListener("DOMContentLoaded", () => {
+      el("lookup-form").addEventListener("submit", (e) => { e.preventDefault(); onLookup(); });
+      el("lookup-btn").addEventListener("click", onLookup);
+      // デモ用初期値
+      el("ip").value = "240b:13:1da0:3ef0:2dc7:7425:b6d3:9b8e";
+    });
+  </script>
+</body>
+</html>
